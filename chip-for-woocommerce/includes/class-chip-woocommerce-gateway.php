@@ -105,6 +105,15 @@ class Chip_Woocommerce_Gateway extends WC_Payment_Gateway {
 	protected $disable_recurring_support;
 
 	/**
+	 * Whether the current change payment method request must leave the
+	 * subscription on its current payment method because the saved card it
+	 * posted was rejected.
+	 *
+	 * @var bool
+	 */
+	protected $rejected_payment_method_change = false;
+
+	/**
 	 * Payment method whitelist.
 	 *
 	 * @var array
@@ -892,7 +901,7 @@ class Chip_Woocommerce_Gateway extends WC_Payment_Gateway {
 		$payment_id = WC()->session->get( 'chip_preauthorize' );
 
 		if ( ! $payment_id && isset( $_SERVER['HTTP_X_SIGNATURE'] ) ) {
-			$content   = file_get_contents( 'php://input' );
+			$content   = $this->read_callback_body();
 			$signature = isset( $_SERVER['HTTP_X_SIGNATURE'] ) ? sanitize_text_field( wp_unslash( $_SERVER['HTTP_X_SIGNATURE'] ) ) : '';
 
 			// phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.obfuscation_base64_decode
@@ -906,7 +915,17 @@ class Chip_Woocommerce_Gateway extends WC_Payment_Gateway {
 		} elseif ( $payment_id ) {
 			$payment = $this->api()->get_payment( $payment_id );
 		} else {
-			wp_die( esc_html__( 'Unexpected response', 'chip-for-woocommerce' ) );
+			// The customer came back without a payment to finish: send them to
+			// the saved-cards screen with a notice instead of an error page.
+			wc_add_notice( __( 'We could not find the payment for this request. Please try again.', 'chip-for-woocommerce' ), 'error' );
+			wp_safe_redirect( wc_get_account_endpoint_url( 'payment-methods' ) );
+			exit;
+		}
+
+		$owner_check = $this->validate_token_purchase_owner( $payment );
+
+		if ( is_wp_error( $owner_check ) ) {
+			wp_die( esc_html( $owner_check->get_error_message() ), '', array( 'response' => 400 ) );
 		}
 
 		if ( 'preauthorized' !== $payment['status'] ) {
@@ -915,15 +934,28 @@ class Chip_Woocommerce_Gateway extends WC_Payment_Gateway {
 			exit;
 		}
 
-		$this->get_lock( $payment_id );
+		$lock_id = absint( isset( $payment['reference'] ) ? $payment['reference'] : 0 );
+
+		if ( 0 === $lock_id ) {
+			$lock_id = absint( crc32( (string) $payment_id ) );
+		}
+
+		if ( ! $this->get_lock( $lock_id ) ) {
+			wp_die(
+				esc_html__( 'Another request is processing this payment method. Please try again.', 'chip-for-woocommerce' ),
+				'',
+				array( 'response' => 503 )
+			);
+		}
 
 		if ( $this->store_recurring_token( $payment, $payment['reference'] ) ) {
 			wc_add_notice( __( 'Payment method successfully added.', 'chip-for-woocommerce' ) );
+			delete_transient( 'chip_token_purchase_' . $payment_id );
 		} else {
 			wc_add_notice( __( 'Unable to add payment method to your account.', 'chip-for-woocommerce' ), 'error' );
 		}
 
-		$this->release_lock( $payment_id );
+		$this->release_lock( $lock_id );
 
 		wp_safe_redirect( wc_get_account_endpoint_url( 'payment-methods' ) );
 		exit;
@@ -948,7 +980,13 @@ class Chip_Woocommerce_Gateway extends WC_Payment_Gateway {
 
 		$this->api()->log_info( 'received callback for Order ID: ' . $order_id );
 
-		$this->get_lock( $order_id );
+		if ( ! $this->get_lock( $order_id ) ) {
+			wp_die(
+				esc_html__( 'Another request is processing this order. Please retry.', 'chip-for-woocommerce' ),
+				'',
+				array( 'response' => 503 )
+			);
+		}
 
 		// Clear post cache to ensure fresh data is retrieved when object cache is configured.
 		// Note: This covers legacy order storage (posts table). For HPOS (High-Performance Order
@@ -963,21 +1001,45 @@ class Chip_Woocommerce_Gateway extends WC_Payment_Gateway {
 			wp_die( esc_html__( 'Order not found', 'chip-for-woocommerce' ) );
 		}
 
+		// An unsigned callback is the customer's browser returning from the
+		// payment page. It changes order state and redirects to the keyed
+		// order-received URL, so the caller must prove it owns the order.
+		// Signed callbacks come from the gateway and are exempt.
+		if ( ! $this->callback_request_owns_order( $order ) ) {
+			$this->release_lock( $order_id );
+
+			// The visitor may not have a session cookie yet; set it so the
+			// notice survives the redirect and the message is actually shown.
+			if ( function_exists( 'WC' ) && WC()->session && method_exists( WC()->session, 'set_customer_session_cookie' ) ) {
+				WC()->session->set_customer_session_cookie( true );
+			}
+
+			wc_add_notice(
+				__( 'Please use the order link from your confirmation email to view this order.', 'chip-for-woocommerce' ),
+				'error'
+			);
+			$shop_url = function_exists( 'wc_get_page_permalink' ) ? wc_get_page_permalink( 'shop' ) : '';
+			wp_safe_redirect( $shop_url ? $shop_url : home_url( '/' ) );
+			exit;
+		}
+
 		$this->log_order_info( 'received success callback', $order );
 
 		// Use the order's payment method to get the correct meta key (handles legacy callbacks).
 		$order_payment_method = $order->get_payment_method();
 		$payment              = $order->get_meta( '_' . $order_payment_method . '_purchase', true );
-		$payment_id           = isset( $payment['id'] ) ? $payment['id'] : '';
+		$stored_payment_id    = isset( $payment['id'] ) ? (string) $payment['id'] : '';
+		$payment_id           = $stored_payment_id;
 
 		if ( isset( $_SERVER['HTTP_X_SIGNATURE'] ) ) {
-			$content = file_get_contents( 'php://input' );
+			$content = $this->read_callback_body( $order_id );
 
 			$signature = isset( $_SERVER['HTTP_X_SIGNATURE'] ) ? sanitize_text_field( wp_unslash( $_SERVER['HTTP_X_SIGNATURE'] ) ) : '';
 			// phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.obfuscation_base64_decode -- Required to decode RSA signature from payment gateway for verification.
 			if ( openssl_verify( $content, base64_decode( $signature ), $this->get_public_key(), 'sha256WithRSAEncryption' ) !== 1 ) {
 				$message = __( 'Success callback failed to be processed due to failure in verification.', 'chip-for-woocommerce' );
 				$this->log_order_info( $message, $order );
+				$this->release_lock( $order_id );
 				wp_die( esc_html( $message ) );
 			}
 
@@ -986,7 +1048,21 @@ class Chip_Woocommerce_Gateway extends WC_Payment_Gateway {
 		} elseif ( $payment_id ) {
 			$payment = $this->api()->get_payment( $payment_id );
 		} else {
-			wp_die( esc_html__( 'Unexpected response', 'chip-for-woocommerce' ) );
+			// Unsigned return for an order that never recorded a payment: the
+			// browser came back (or was reloaded) after the purchase call failed,
+			// so there is nothing to complete. Answer like a shop, not with a
+			// WordPress error page.
+			$this->release_lock( $order_id );
+
+			if ( $order->is_paid() ) {
+				wp_safe_redirect( $this->get_return_url( $order ) );
+				exit;
+			}
+
+			$this->log_order_info( 'callback without a payment to process', $order );
+			wc_add_notice( __( 'We could not find a payment for this order. Please try again.', 'chip-for-woocommerce' ), 'error' );
+			wp_safe_redirect( $order->get_checkout_payment_url() );
+			exit;
 		}
 
 		if ( has_action( 'wc_' . $this->id . '_before_handle_callback_order' ) || has_action( 'chip_' . $this->id . '_before_handle_callback_order' ) ) {
@@ -1009,6 +1085,21 @@ class Chip_Woocommerce_Gateway extends WC_Payment_Gateway {
 			wp_die( esc_html( $message ) );
 		}
 
+		// Bind the purchase in the callback body to the order that received it.
+		// A saved-card checkout charges before the purchase meta is saved, so a very
+		// fast callback for a new attempt can arrive while the order still records the
+		// previous one. It is refused here and accepted on the gateway's retry.
+		$purchase_id_history = $order->get_meta( '_' . $order_payment_method . '_purchase_ids', true );
+		$binding             = $this->validate_callback_payment( $payment, $order_id, $stored_payment_id, $purchase_id_history, $order_payment_method );
+
+		if ( is_wp_error( $binding ) ) {
+			$this->log_order_info( 'callback rejected: ' . $binding->get_error_message() . ' Purchase ID: ' . $payment_id, $order );
+			$this->release_lock( $order_id );
+			// 4xx: the request is wrong for this order, not a transient error. The
+			// gateway retries every non-2xx response; this only keeps the answer honest.
+			wp_die( esc_html( $binding->get_error_message() ), '', array( 'response' => 400 ) );
+		}
+
 		if ( 'paid' === $payment['status'] ) {
 			if ( $this->order_contains_pre_order( $order ) && $this->order_requires_payment_tokenization( $order ) ) {
 				if ( $payment['is_recurring_token'] || ! empty( $payment['recurring_token'] ) ) {
@@ -1020,7 +1111,7 @@ class Chip_Woocommerce_Gateway extends WC_Payment_Gateway {
 
 				WC_Pre_Orders_Order::mark_order_as_pre_ordered( $order );
 			} elseif ( ! $order->is_paid() ) {
-				$this->payment_complete( $order, $payment );
+				$this->complete_payment_if_amount_matches( $order, $payment );
 			}
 
 			WC()->cart->empty_cart();
@@ -1045,6 +1136,11 @@ class Chip_Woocommerce_Gateway extends WC_Payment_Gateway {
 			$this->log_order_info( 'payment preauthorized (RM0 authorization). Purchase ID: ' . $payment['id'], $order );
 		} elseif ( 'hold' === $payment['status'] ) {
 			// Handle hold payments (delayed capture with actual payment amount).
+
+			// A fresh authorization means the hold is valid again, even when the order
+			// is already on-hold, so the expired marker must not survive it.
+			$order->delete_meta_data( '_chip_hold_expired' );
+
 			if ( $payment['is_recurring_token'] || ! empty( $payment['recurring_token'] ) ) {
 				$token = $this->store_recurring_token( $payment, $order->get_user_id() );
 				if ( $token ) {
@@ -1056,6 +1152,7 @@ class Chip_Woocommerce_Gateway extends WC_Payment_Gateway {
 			if ( $this->order_contains_pre_order( $order ) ) {
 				$this->store_purchase_meta( $order, $payment, $order_payment_method );
 				$order->update_meta_data( '_chip_can_void', 'yes' );
+				$order->delete_meta_data( '_chip_hold_expired' );
 				$order->update_meta_data( '_chip_hold_timestamp', time() );
 				$order->set_transaction_id( $payment['id'] );
 				$order->save();
@@ -1064,6 +1161,7 @@ class Chip_Woocommerce_Gateway extends WC_Payment_Gateway {
 				// Set order to On Hold for hold payments awaiting capture.
 				$this->store_purchase_meta( $order, $payment, $order_payment_method );
 				$order->update_meta_data( '_chip_can_void', 'yes' );
+				$order->delete_meta_data( '_chip_hold_expired' );
 				$order->update_meta_data( '_chip_hold_timestamp', time() );
 				$order->set_transaction_id( $payment['id'] );
 				/* translators: %s: Transaction ID */
@@ -1076,7 +1174,9 @@ class Chip_Woocommerce_Gateway extends WC_Payment_Gateway {
 
 			$this->log_order_info( 'payment on hold, awaiting capture. Purchase ID: ' . $payment['id'], $order );
 		} elseif ( ! $order->is_paid() ) {
-			if ( $order->has_status( 'pending' ) ) {
+			// Only a final gateway status fails a pending order, so a status
+			// that can still be paid leaves the order open.
+			if ( $order->has_status( 'pending' ) && $this->callback_status_fails_order( $payment['status'] ) ) {
 				$order->update_status( 'failed' );
 			}
 			$this->log_order_info( 'payment not successful. Purchase ID: ' . $payment['id'], $order );
@@ -1096,6 +1196,13 @@ class Chip_Woocommerce_Gateway extends WC_Payment_Gateway {
 
 		$redirect_url = $this->get_return_url( $order );
 
+		// A return with an unpaid order must not show the "thank you" page.
+		// Send the customer back to the order-pay page to retry.
+		if ( ! $order->is_paid() && ! $order->has_status( array( 'pre-ordered', 'on-hold' ) ) ) {
+			wc_add_notice( __( 'Your payment was not completed. Please try again.', 'chip-for-woocommerce' ), 'error' );
+			$redirect_url = $order->get_checkout_payment_url();
+		}
+
 		if ( 'yes' === $this->cancel_order_flow && ! $order->is_paid() && ! $order->has_status( array( 'pre-ordered', 'on-hold' ) ) ) {
 			$redirect_url = esc_url_raw( $order->get_cancel_order_url_raw() );
 		}
@@ -1111,6 +1218,623 @@ class Chip_Woocommerce_Gateway extends WC_Payment_Gateway {
 		wp_safe_redirect( $redirect_url );
 
 		exit;
+	}
+
+	/**
+	 * Whether the current request is allowed to act on this order's callback.
+	 *
+	 * Signed callbacks come from the gateway. An unsigned request is the
+	 * customer's browser returning from the payment page; it must prove it owns
+	 * the order before the handler changes state or returns the keyed
+	 * order-received URL.
+	 *
+	 * @param WC_Order $order Order.
+	 * @return bool
+	 */
+	protected function callback_request_owns_order( $order ) {
+		if ( isset( $_SERVER['HTTP_X_SIGNATURE'] ) ) {
+			return true;
+		}
+
+		if ( is_user_logged_in() && (int) get_current_user_id() === (int) $order->get_user_id() ) {
+			return true;
+		}
+
+		if ( function_exists( 'WC' ) && WC()->session ) {
+			$awaiting = absint( WC()->session->get( 'order_awaiting_payment' ) );
+			if ( $awaiting > 0 && $awaiting === (int) $order->get_id() ) {
+				return true;
+			}
+		}
+
+		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Callback from the payment gateway; the key is the customer's proof of ownership.
+		$key = isset( $_GET['key'] ) ? sanitize_text_field( wp_unslash( $_GET['key'] ) ) : '';
+		if ( '' !== $key && hash_equals( (string) $order->get_order_key(), $key ) ) {
+			return true;
+		}
+
+		return false;
+	}
+
+	/**
+	 * Whether a non-paid gateway status ends the order.
+	 *
+	 * CHIP purchase statuses that end a purchase are expired, cancelled,
+	 * blocked and overdue. A status such as due, created or viewed can still
+	 * become paid, so it must not fail the order.
+	 *
+	 * @param string $status Gateway payment status.
+	 * @return bool
+	 */
+	protected function callback_status_fails_order( $status ) {
+		return in_array( strtolower( (string) $status ), array( 'expired', 'cancelled', 'blocked', 'overdue' ), true );
+	}
+
+	/**
+	 * Read the raw callback request body.
+	 *
+	 * Isolated in a method so the callback handler can be driven by tests, which
+	 * cannot populate php://input.
+	 *
+	 * @param int $order_id Order whose lock this request holds, if any.
+	 * @return string
+	 */
+	protected function read_callback_body( $order_id = 0 ) {
+		$max_bytes = 1024 * 1024;
+		$length    = isset( $_SERVER['CONTENT_LENGTH'] ) ? (int) $_SERVER['CONTENT_LENGTH'] : 0;
+
+		if ( $length > $max_bytes ) {
+			$this->release_callback_lock( $order_id );
+			wp_die(
+				esc_html__( 'Callback body is too large.', 'chip-for-woocommerce' ),
+				esc_html__( 'Payload Too Large', 'chip-for-woocommerce' ),
+				array( 'response' => 413 )
+			);
+		}
+
+		$handle = fopen( 'php://input', 'rb' );
+		if ( false === $handle ) {
+			return '';
+		}
+
+		$body = stream_get_contents( $handle, $max_bytes + 1 );
+		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Closing the php://input stream, not a local file.
+		fclose( $handle );
+
+		if ( false === $body || strlen( $body ) > $max_bytes ) {
+			$this->release_callback_lock( $order_id );
+			wp_die(
+				esc_html__( 'Callback body is too large.', 'chip-for-woocommerce' ),
+				esc_html__( 'Payload Too Large', 'chip-for-woocommerce' ),
+				array( 'response' => 413 )
+			);
+		}
+
+		return $body;
+	}
+
+	/**
+	 * Release an order lock held by the callback reader, when there is one.
+	 *
+	 * @param int $order_id Order ID.
+	 * @return void
+	 */
+	private function release_callback_lock( $order_id ) {
+		if ( $order_id > 0 ) {
+			$this->release_lock( $order_id );
+		}
+	}
+
+	/**
+	 * Check that a token purchase is the one this site started for that customer.
+	 *
+	 * The add-payment-method purchase is created with the customer's user id as its
+	 * reference, and the id is remembered in a transient at create time. Without
+	 * that record any signed purchase could be used to attach a token to an account.
+	 *
+	 * @param array $payment Decoded purchase payload.
+	 * @return true|WP_Error
+	 */
+	public function validate_token_purchase_owner( $payment ) {
+		$payment_id = isset( $payment['id'] ) ? (string) $payment['id'] : '';
+		$reference  = isset( $payment['reference'] ) ? (string) $payment['reference'] : '';
+
+		if ( '' === $payment_id || '' === $reference ) {
+			return new WP_Error(
+				'chip_callback_payment_id_missing',
+				__( 'Success callback rejected: the payment has no purchase ID.', 'chip-for-woocommerce' )
+			);
+		}
+
+		$owner = get_transient( 'chip_token_purchase_' . $payment_id );
+
+		if ( false === $owner || (string) $owner !== $reference ) {
+			return new WP_Error(
+				'chip_callback_payment_mismatch',
+				__( 'Success callback rejected: the payment does not belong to this customer.', 'chip-for-woocommerce' )
+			);
+		}
+
+		return true;
+	}
+
+	/**
+	 * Check that the purchase in a callback belongs to the order the request names.
+	 *
+	 * The callback handler takes the purchase from the request body; this is what
+	 * ties it to the order whose callback URL was called.
+	 *
+	 * @param array       $payment          Decoded purchase payload.
+	 * @param int         $order_id         Order the callback was delivered for.
+	 * @param string      $stored_payment_id Purchase id stored on the order, if any.
+	 * @param array|mixed $history          Purchase ids previously attempted on the order.
+	 * @param string      $payment_method   Payment method the order was placed with.
+	 * @return true|WP_Error True when the payload belongs to this order.
+	 */
+	public function validate_callback_payment( $payment, $order_id, $stored_payment_id, $history = array(), $payment_method = '' ) {
+		$payment_id = isset( $payment['id'] ) ? (string) $payment['id'] : '';
+
+		if ( '' === $payment_id ) {
+			return new WP_Error(
+				'chip_callback_payment_id_missing',
+				__( 'Success callback rejected: the payment has no purchase ID.', 'chip-for-woocommerce' )
+			);
+		}
+
+		$stored_payment_id = (string) $stored_payment_id;
+
+		if ( '' !== $stored_payment_id && $payment_id === $stored_payment_id ) {
+			return true;
+		}
+
+		// A customer who retried payment leaves earlier purchases behind; a delayed
+		// callback for one of those attempts still belongs to this order.
+		if ( is_array( $history ) ) {
+			foreach ( $history as $attempt_id ) {
+				if ( (string) $attempt_id === $payment_id ) {
+					return true;
+				}
+			}
+		}
+
+		// Orders created before purchase meta was stored have nothing to compare
+		// against, so fall back to the reference, which is the order id at purchase
+		// create. Only for orders placed through a CHIP gateway: on a cash on delivery
+		// or bank transfer order a numeric reference would otherwise pass.
+		if ( '' === $stored_payment_id && empty( $history ) && $this->is_chip_order_payment_method( $payment_method ) && $this->payment_brand_matches( $payment ) ) {
+			$reference = isset( $payment['reference'] ) ? (string) $payment['reference'] : '';
+
+			if ( '' !== $reference && (string) $order_id === $reference ) {
+				return true;
+			}
+		}
+
+		return new WP_Error(
+			'chip_callback_payment_mismatch',
+			__( 'Success callback rejected: the payment does not belong to this order.', 'chip-for-woocommerce' )
+		);
+	}
+
+	/**
+	 * Whether an order's stored payment method is one of this plugin's gateways.
+	 *
+	 * Covers the standard gateway ids and the merchant-created payment blocks.
+	 *
+	 * @param string $payment_method Payment method stored on the order.
+	 * @return bool
+	 */
+	public function is_chip_order_payment_method( $payment_method ) {
+		if ( class_exists( 'Chip_Woocommerce_Payment_Blocks' ) ) {
+			return Chip_Woocommerce_Payment_Blocks::is_chip_gateway_id( $payment_method );
+		}
+
+		return 0 === strpos( (string) $payment_method, 'wc_gateway_chip' );
+	}
+
+	/**
+	 * Whether a purchase payload's brand is this gateway's brand.
+	 *
+	 * The verification key is scoped to the credentials that fetched it, but a
+	 * payload does carry the brand it was created under, so a purchase created for
+	 * one brand can be refused by another brand's gateway before anything else is
+	 * compared. A payload with no brand, or a gateway with no brand configured, is
+	 * not judged here.
+	 *
+	 * @param array $payment Decoded purchase payload.
+	 * @return bool
+	 */
+	public function payment_brand_matches( $payment ) {
+		$payload_brand = isset( $payment['brand_id'] ) && is_scalar( $payment['brand_id'] ) ? strtolower( (string) $payment['brand_id'] ) : '';
+		$own_brand     = strtolower( (string) $this->brand_id );
+
+		if ( '' === $payload_brand || '' === $own_brand ) {
+			return true;
+		}
+
+		return $payload_brand === $own_brand;
+	}
+
+	/**
+	 * Remember the purchase created for a subscription payment-method change.
+	 *
+	 * The callback has to know which purchases this site created for the
+	 * subscription, not just which subscription the request names: the reference
+	 * alone is guessable, and a session can be lost while the payer is on the
+	 * payment page. The last few attempts are kept so a retry does not invalidate
+	 * an earlier purchase that is still payable.
+	 *
+	 * @param int   $subscription_id Subscription id.
+	 * @param array $payment         Purchase payload returned by the gateway.
+	 * @return void
+	 */
+	protected function remember_payment_method_change_purchase( $subscription_id, $payment ) {
+		if ( empty( $payment['id'] ) || ! function_exists( 'wcs_get_subscription' ) ) {
+			return;
+		}
+
+		$subscription = wcs_get_subscription( $subscription_id );
+
+		if ( ! $subscription ) {
+			return;
+		}
+
+		$history = $subscription->get_meta( '_chip_payment_method_change_purchases' );
+		$history = is_array( $history ) ? $history : array();
+
+		$purchase_id = (string) $payment['id'];
+
+		if ( ! in_array( $purchase_id, $history, true ) ) {
+			$history[] = $purchase_id;
+		}
+
+		$subscription->update_meta_data( '_chip_payment_method_change_purchases', array_slice( $history, -5 ) );
+		$subscription->save();
+	}
+
+	/**
+	 * Check that a payment-method-change callback carries a purchase this site made.
+	 *
+	 * Accepts the purchase recorded for the session that started the change, or one
+	 * this site stored on the subscription. A subscription with no record at all
+	 * (an upgrade in the middle of a change) falls through to the reference check.
+	 * The purchase's brand must be this gateway's brand when both are known.
+	 *
+	 * @param array  $payment         Decoded purchase payload.
+	 * @param int    $subscription_id Subscription id.
+	 * @param string $session_payment_id Purchase id the session started, if any.
+	 * @return true|WP_Error
+	 */
+	public function validate_payment_method_change_purchase( $payment, $subscription_id, $session_payment_id = '' ) {
+		$payment_id = isset( $payment['id'] ) && is_scalar( $payment['id'] ) ? (string) $payment['id'] : '';
+
+		if ( '' === $payment_id ) {
+			return new WP_Error(
+				'chip_callback_payment_id_missing',
+				__( 'Success callback rejected: the payment has no purchase ID.', 'chip-for-woocommerce' )
+			);
+		}
+
+		if ( ! $this->payment_brand_matches( $payment ) ) {
+			return new WP_Error(
+				'chip_callback_brand_mismatch',
+				__( 'Success callback rejected: the payment belongs to another account.', 'chip-for-woocommerce' )
+			);
+		}
+
+		$known = array();
+
+		if ( '' !== (string) $session_payment_id ) {
+			$known[] = (string) $session_payment_id;
+		}
+
+		if ( function_exists( 'wcs_get_subscription' ) ) {
+			$subscription = wcs_get_subscription( $subscription_id );
+
+			if ( $subscription ) {
+				$history = $subscription->get_meta( '_chip_payment_method_change_purchases' );
+				$history = is_array( $history ) ? $history : array();
+
+				foreach ( $history as $attempt_id ) {
+					$known[] = (string) $attempt_id;
+				}
+			}
+		}
+
+		if ( empty( $known ) ) {
+			// Nothing recorded: the reference check that follows still gates this.
+			return true;
+		}
+
+		if ( in_array( $payment_id, $known, true ) ) {
+			return true;
+		}
+
+		return new WP_Error(
+			'chip_callback_payment_mismatch',
+			__( 'Success callback rejected: the payment was not started for this subscription.', 'chip-for-woocommerce' )
+		);
+	}
+
+	/**
+	 * Check that a callback purchase references the object its URL names.
+	 *
+	 * Used by the subscription payment-method-change callback, whose purchases are
+	 * created with the subscription id as their reference.
+	 *
+	 * @param array $payment            Decoded purchase payload.
+	 * @param int   $expected_reference Reference the purchase must carry.
+	 * @return true|WP_Error
+	 */
+	public function validate_callback_reference( $payment, $expected_reference ) {
+		$reference = isset( $payment['reference'] ) ? (string) $payment['reference'] : '';
+
+		if ( '' !== $reference && (string) $expected_reference === $reference ) {
+			return true;
+		}
+
+		return new WP_Error(
+			'chip_callback_reference_mismatch',
+			__( 'Success callback rejected: the payment does not belong to this request.', 'chip-for-woocommerce' )
+		);
+	}
+
+	/**
+	 * Compare a paid purchase total and currency with the order it is completing.
+	 *
+	 * `purchase.total` is documented as calculated from the products, while the order
+	 * total sent to the gateway is `purchase.total_override`, and the two can differ
+	 * once shipping, fees or discounts are involved. Either value matching the order
+	 * total is accepted; a purchase created at a different amount matches neither.
+	 *
+	 * Renewals are charged from the `$total_amount` argument of `auto_charge()`, so a
+	 * subscriptions filter that changes the charged amount can put a renewal on hold.
+	 *
+	 * @param array    $payment Decoded purchase payload.
+	 * @param WC_Order $order   Order about to be completed.
+	 * @return true|WP_Error True when the paid amount matches, or cannot be compared.
+	 */
+	public function payment_matches_order_amount( $payment, $order ) {
+		$currency = isset( $payment['purchase']['currency'] ) ? $payment['purchase']['currency'] : null;
+
+		$candidates = array();
+		foreach ( array( 'total_override', 'total' ) as $field ) {
+			if ( isset( $payment['purchase'][ $field ] ) && null !== $payment['purchase'][ $field ] ) {
+				$candidates[] = (int) $payment['purchase'][ $field ];
+			}
+		}
+
+		if ( empty( $candidates ) || null === $currency ) {
+			// Nothing to compare against: say so rather than silently skipping.
+			$this->log_order_info( 'callback amount not compared: the purchase payload carries no total or currency', $order );
+			return true;
+		}
+
+		// Same expression the purchase was created with.
+		$order_total    = (int) round( (float) $order->get_total() * 100 );
+		$order_currency = (string) $order->get_currency();
+
+		if ( in_array( $order_total, $candidates, true )
+			&& strtoupper( (string) $currency ) === strtoupper( $order_currency ) ) {
+			return true;
+		}
+
+		return new WP_Error(
+			'chip_callback_amount_mismatch',
+			sprintf(
+				/* translators: 1: paid amount, 2: paid currency, 3: order amount, 4: order currency */
+				__( 'Paid amount does not match the order: received %1$s %2$s, order is %3$s %4$s.', 'chip-for-woocommerce' ),
+				number_format( (int) $candidates[0] / 100, 2, '.', '' ),
+				strtoupper( (string) $currency ),
+				number_format( $order_total / 100, 2, '.', '' ),
+				strtoupper( $order_currency )
+			)
+		);
+	}
+
+	/**
+	 * Complete the payment, unless the paid amount does not match the order.
+	 *
+	 * Shared by the callback and the scheduled status re-check so a completion cannot
+	 * bypass the amount comparison.
+	 *
+	 * @param WC_Order $order   Order to complete.
+	 * @param array    $payment Decoded purchase payload.
+	 * @return bool True when the order was completed.
+	 */
+	public function complete_payment_if_amount_matches( $order, $payment ) {
+		if ( ! $this->order_contains_pre_order( $order ) ) {
+			$check = $this->payment_matches_order_amount( $payment, $order );
+
+			/**
+			 * Filter whether a paid purchase matches the order it is completing.
+			 *
+			 * An integration that changes the amount or the currency of a purchase
+			 * (a currency converter, for example) sends figures the order does not
+			 * carry, so the comparison above fails for every order it converts. That
+			 * integration can vouch for the figures here, against what it recorded
+			 * when it created the purchase, instead of the order going on hold.
+			 *
+			 * Return true to complete the order, or a WP_Error to keep the order on
+			 * hold with that message.
+			 *
+			 * @param true|WP_Error            $check   Result of the amount comparison.
+			 * @param array                    $payment Decoded purchase payload.
+			 * @param WC_Order                 $order   Order about to be completed.
+			 * @param Chip_Woocommerce_Gateway $gateway Gateway instance.
+			 */
+			$check = apply_filters( 'chip_' . $this->id . '_payment_matches_order_amount', $check, $payment, $order, $this );
+
+			if ( is_wp_error( $check ) ) {
+				$this->hold_for_amount_mismatch( $order, $payment, $check );
+				return false;
+			}
+		}
+
+		$this->payment_complete( $order, $payment );
+
+		return true;
+	}
+
+	/**
+	 * Put an order on hold because the paid amount differs from its total.
+	 *
+	 * Idempotent: repeat deliveries of the same purchase do not stack notes or
+	 * re-run the status change.
+	 *
+	 * @param WC_Order $order   Order.
+	 * @param array    $payment Decoded purchase payload.
+	 * @param WP_Error $error   Mismatch error.
+	 * @return void
+	 */
+	public function hold_for_amount_mismatch( $order, $payment, $error ) {
+		$purchase_id = isset( $payment['id'] ) ? (string) $payment['id'] : '';
+
+		if ( '' !== $purchase_id && $purchase_id === (string) $order->get_meta( '_chip_amount_mismatch_purchase' ) ) {
+			return;
+		}
+
+		$this->log_order_info( 'callback amount mismatch. ' . $error->get_error_message() . ' Purchase ID: ' . $purchase_id, $order );
+
+		/* translators: %s: Purchase ID */
+		$order->add_order_note( $error->get_error_message() . ' ' . sprintf( __( 'Purchase ID: %s.', 'chip-for-woocommerce' ), $purchase_id ) );
+		$order->add_order_note( __( 'The money was received but the order is on hold. Review the payment, then either accept the received amount from this order or refund it.', 'chip-for-woocommerce' ) );
+		$order->update_meta_data( '_chip_amount_mismatch_purchase', $purchase_id );
+		$order->update_status( OrderInternalStatus::ON_HOLD, __( 'Payment received but the amount does not match the order.', 'chip-for-woocommerce' ) );
+		$order->save();
+	}
+
+	/**
+	 * Accept a payment that was held because its amount did not match the order.
+	 *
+	 * The purchase is already paid at the gateway. This marks the order paid with
+	 * the stored purchase and clears the mismatch marker, so the order stops
+	 * being stuck in a state that no admin action could resolve.
+	 *
+	 * @param WC_Order $order Order to resolve.
+	 * @return true|WP_Error True when the order was completed.
+	 */
+	public function accept_amount_mismatch( $order ) {
+		$mismatch_purchase_id = (string) $order->get_meta( '_chip_amount_mismatch_purchase' );
+
+		if ( '' === $mismatch_purchase_id ) {
+			return new WP_Error( 'chip_no_amount_mismatch', __( 'This order is not waiting for a mismatched payment to be reviewed.', 'chip-for-woocommerce' ) );
+		}
+
+		// The hold is the only state this resolves; anything else means the order
+		// moved on after the screen was opened.
+		// has_status() compares the stored slug; OrderInternalStatus carries the
+		// 'wc-' prefix that update_status() strips, so it cannot be used here.
+		if ( ! $order->has_status( 'on-hold' ) ) {
+			return new WP_Error( 'chip_mismatch_order_moved', __( 'This order is no longer on hold, so there is no mismatched payment to accept.', 'chip-for-woocommerce' ) );
+		}
+
+		$order_id = (int) $order->get_id();
+
+		// The same per-order lock the callback takes, so a double click cannot
+		// complete the order twice.
+		if ( ! $this->get_lock( $order_id ) ) {
+			return new WP_Error( 'chip_lock_busy', __( 'Another request is processing this order. Please try again.', 'chip-for-woocommerce' ) );
+		}
+
+		try {
+			// Read the payment from the gateway. The stored payload is the purchase
+			// as created: it says nothing about whether the money arrived, it may
+			// belong to an earlier attempt than the one that was held, and it carries
+			// no card data, so a token could not be stored from it.
+			$payment = $this->api()->get_payment( $mismatch_purchase_id );
+
+			if ( ! is_array( $payment ) || empty( $payment['id'] ) ) {
+				return new WP_Error( 'chip_mismatch_purchase_missing', __( 'The payment could not be read from the payment gateway. Check the payment in the gateway before trying again.', 'chip-for-woocommerce' ) );
+			}
+
+			if ( (string) $payment['id'] !== $mismatch_purchase_id || ( isset( $payment['reference'] ) && (string) $payment['reference'] !== (string) $order_id ) ) {
+				return new WP_Error( 'chip_mismatch_purchase_missing', __( 'The payment the gateway returned does not belong to this order.', 'chip-for-woocommerce' ) );
+			}
+
+			$status = isset( $payment['status'] ) && is_scalar( $payment['status'] ) ? strtolower( (string) $payment['status'] ) : '';
+
+			if ( 'paid' !== $status ) {
+				return new WP_Error(
+					'chip_mismatch_not_paid',
+					sprintf(
+						/* translators: %s: status the gateway reported */
+						__( 'The payment is not paid at the gateway (status: %s), so it cannot be accepted.', 'chip-for-woocommerce' ),
+						'' !== $status ? $status : 'unknown'
+					)
+				);
+			}
+
+			$received = $this->paid_amount_from_payment( $payment, $order );
+
+			$this->payment_complete( $order, $payment );
+
+			$order->delete_meta_data( '_chip_amount_mismatch_purchase' );
+
+			$order->add_order_note(
+				sprintf(
+					/* translators: 1: administrator, 2: paid amount, 3: paid currency, 4: order amount, 5: order currency, 6: Purchase ID */
+					__( 'Mismatched payment accepted by %1$s. Received %2$s %3$s against an order total of %4$s %5$s. Purchase ID: %6$s.', 'chip-for-woocommerce' ),
+					$this->current_admin_name(),
+					number_format( $received['amount'] / 100, 2, '.', '' ),
+					$received['currency'],
+					number_format( (float) $order->get_total(), 2, '.', '' ),
+					strtoupper( (string) $order->get_currency() ),
+					$mismatch_purchase_id
+				)
+			);
+			$order->save();
+
+			return true;
+		} finally {
+			$this->release_lock( $order_id );
+		}
+	}
+
+	/**
+	 * The amount and currency the gateway says it received.
+	 *
+	 * @param array    $payment Decoded purchase payload.
+	 * @param WC_Order $order   Order being completed.
+	 * @return array{amount:int,currency:string}
+	 */
+	private function paid_amount_from_payment( $payment, $order ) {
+		$amount   = null;
+		$currency = null;
+
+		if ( isset( $payment['payment']['amount'] ) && is_numeric( $payment['payment']['amount'] ) ) {
+			$amount   = (int) $payment['payment']['amount'];
+			$currency = isset( $payment['payment']['currency'] ) ? (string) $payment['payment']['currency'] : null;
+		}
+
+		if ( null === $amount ) {
+			foreach ( array( 'total_override', 'total' ) as $field ) {
+				if ( isset( $payment['purchase'][ $field ] ) && is_numeric( $payment['purchase'][ $field ] ) ) {
+					$amount   = (int) $payment['purchase'][ $field ];
+					$currency = isset( $payment['purchase']['currency'] ) ? (string) $payment['purchase']['currency'] : null;
+					break;
+				}
+			}
+		}
+
+		return array(
+			'amount'   => null === $amount ? (int) round( (float) $order->get_total() * 100 ) : $amount,
+			'currency' => strtoupper( null === $currency || '' === $currency ? (string) $order->get_currency() : $currency ),
+		);
+	}
+
+	/**
+	 * Display name of the administrator performing the action.
+	 *
+	 * @return string
+	 */
+	private function current_admin_name() {
+		$admin = function_exists( 'wp_get_current_user' ) ? wp_get_current_user() : null;
+
+		if ( $admin && isset( $admin->display_name ) && '' !== $admin->display_name ) {
+			return (string) $admin->display_name;
+		}
+
+		return __( 'an administrator', 'chip-for-woocommerce' );
 	}
 
 	/**
@@ -1941,6 +2665,16 @@ class Chip_Woocommerce_Gateway extends WC_Payment_Gateway {
 		if ( isset( $_GET['change_payment_method'] ) ) {
 			$subscription_id = absint( $_GET['change_payment_method'] );
 			if ( $subscription_id > 0 && function_exists( 'wcs_is_subscription' ) && wcs_is_subscription( $subscription_id ) ) {
+				// The subscription id comes from the query string and the order
+				// being paid is a different object, so the customer has to be
+				// allowed to change that subscription's payment method.
+				if ( ! current_user_can( 'edit_shop_subscription_payment_method', $subscription_id ) ) {
+					wc_add_notice( __( 'You are not allowed to change the payment method of this subscription.', 'chip-for-woocommerce' ), 'error' );
+					$this->api()->log_error( 'payment method change refused, the current user may not edit subscription ' . $subscription_id );
+
+					return array( 'result' => 'failure' );
+				}
+
 				return $this->process_payment_method_change( $subscription_id );
 			}
 		}
@@ -1983,11 +2717,13 @@ class Chip_Woocommerce_Gateway extends WC_Payment_Gateway {
 
 		$due_timestamp = $this->get_due_timestamp();
 
+		$browser_return_url = add_query_arg( 'key', $order->get_order_key(), $callback_url );
+
 		$params = array(
 			'success_callback' => $callback_url,
-			'success_redirect' => $callback_url,
-			'failure_redirect' => $callback_url,
-			'cancel_redirect'  => $callback_url,
+			'success_redirect' => $browser_return_url,
+			'failure_redirect' => $browser_return_url,
+			'cancel_redirect'  => $browser_return_url,
 			'force_recurring'  => false,
 			'send_receipt'     => false,
 			'creator_agent'    => 'WooCommerce: ' . CHIP_WOOCOMMERCE_MODULE_VERSION,
@@ -2259,7 +2995,7 @@ class Chip_Woocommerce_Gateway extends WC_Payment_Gateway {
 
 			$charge_payment = $chip->charge_payment( $payment['id'], array( 'recurring_token' => $token->get_token() ) );
 			/* translators: %1$s: Payment token ID */
-			$order->add_order_note( sprintf( __( 'Token ID: %1$s', 'chip-for-woocommerce' ), $token->get_token() ) );
+			$order->add_order_note( sprintf( __( 'Token ID: %1$s', 'chip-for-woocommerce' ), $this->mask_payment_token( $token->get_token() ) ) );
 
 			$get_payment            = $chip->get_payment( $payment['id'] );
 			$payment_requery_status = $get_payment['status'];
@@ -2383,30 +3119,120 @@ class Chip_Woocommerce_Gateway extends WC_Payment_Gateway {
 
 		$result = $chip->refund_payment( $order->get_transaction_id(), $params );
 
-		if ( is_wp_error( $result ) || isset( $result['__all__'] ) ) {
-			$error_messages = array_map(
-				function ( $error ) {
-					return isset( $error['message'] ) ? $error['message'] : '';
-				},
-				$result['__all__']
-			);
-			$error_details  = implode( '; ', array_filter( $error_messages ) );
+		if ( is_wp_error( $result ) ) {
+			$chip->log_error( 'refund request failed: ' . $result->get_error_message() . ': ' . $order->get_order_number() );
+
+			return new WP_Error( 'chip_refund_failed', $result->get_error_message() );
+		}
+
+		// Chip_Woocommerce_API::call() returns null, not WP_Error, when the
+		// request produced no readable body: a timeout, a connection failure or
+		// a response that is not JSON. The refund may still have been executed,
+		// so the order says so instead of reporting a completed refund.
+		if ( ! is_array( $result ) ) {
+			$order->add_order_note( __( 'Refund not confirmed: the payment gateway did not answer. Check the payment in the gateway before retrying.', 'chip-for-woocommerce' ) );
+			$chip->log_error( 'refund not confirmed, no usable response: ' . $order->get_order_number() );
+
+			return new WP_Error( 'chip_refund_unconfirmed', __( 'Refund not confirmed. The payment gateway did not answer; check the payment before retrying.', 'chip-for-woocommerce' ) );
+		}
+
+		if ( isset( $result['__all__'] ) ) {
+			$error_details = $this->refund_error_details( $result['__all__'] );
 			$chip->log_error( $error_details . ': ' . $order->get_order_number() );
-			return new WP_Error( 'error', $error_details );
+
+			if ( '' === $error_details ) {
+				$error_details = __( 'Refund failed.', 'chip-for-woocommerce' );
+			}
+
+			return new WP_Error( 'chip_refund_rejected', $error_details );
 		}
 
 		$this->log_order_info( 'refund result: ' . wc_print_r( $result, true ), $order );
-		switch ( strtolower( $result['status'] ?? 'failed' ) ) {
+
+		$status    = isset( $result['status'] ) && is_scalar( $result['status'] ) ? strtolower( (string) $result['status'] ) : '';
+		$refund_id = isset( $result['id'] ) && is_scalar( $result['id'] ) ? (string) $result['id'] : '';
+
+		switch ( $status ) {
 			case 'success':
-				$refund_amount = round( $result['payment']['amount'] / 100, 2 ) . $result['payment']['currency'];
+			case 'refunded':
+				// The gateway answers with the refund Payment: amount and
+				// currency describe the refund, not the purchase.
+				$refunded_amount   = isset( $result['payment']['amount'] ) ? round( (float) $result['payment']['amount'] / 100, 2 ) : round( (float) $amount, 2 );
+				$refunded_currency = isset( $result['payment']['currency'] ) ? (string) $result['payment']['currency'] : $order->get_currency();
+
 				$order->add_order_note(
 					/* translators: %1$s: Refund amount with currency, %2$s: Refund ID */
-					sprintf( __( 'Refunded %1$s - Refund ID: %2$s', 'chip-for-woocommerce' ), $refund_amount, $result['id'] )
+					sprintf( __( 'Refunded %1$s - Refund ID: %2$s', 'chip-for-woocommerce' ), $refunded_amount . ' ' . $refunded_currency, $refund_id )
 				);
+
+				return true;
+
+			case 'pending_refund':
+				// The gateway accepted the refund and is still settling it. Reporting
+				// a failure here invites a second refund, so the note carries the
+				// refund id and says not to retry.
+				$order->add_order_note(
+					/* translators: %s: Refund ID */
+					sprintf( __( 'Refund pending at the gateway - Refund ID: %s. Do not retry this refund.', 'chip-for-woocommerce' ), $refund_id )
+				);
+
 				return true;
 		}
 
-		return true;
+		$chip->log_error( 'refund status ' . ( '' !== $status ? $status : 'unknown' ) . ': ' . $order->get_order_number() );
+		$order->add_order_note(
+			sprintf(
+				/* translators: 1: status the gateway answered with, 2: Refund ID */
+				__( 'Refund failed: the payment gateway answered with status "%1$s". Refund ID: %2$s', 'chip-for-woocommerce' ),
+				'' !== $status ? $status : 'unknown',
+				'' !== $refund_id ? $refund_id : __( 'none', 'chip-for-woocommerce' )
+			)
+		);
+
+		return new WP_Error(
+			'chip_refund_failed',
+			sprintf(
+				/* translators: %s: status the gateway answered with */
+				__( 'Refund failed. The payment gateway answered with status "%s".', 'chip-for-woocommerce' ),
+				'' !== $status ? $status : 'unknown'
+			)
+		);
+	}
+
+	/**
+	 * Flatten the gateway's error payload into one line.
+	 *
+	 * The API answers validation problems with `__all__` holding entries shaped
+	 * like `array( 'message' => '...' )`. Anything else in there is skipped
+	 * rather than mapped, so a non-array payload cannot raise a warning while a
+	 * refund is being reported.
+	 *
+	 * @param mixed $errors Error payload from the gateway.
+	 * @return string Messages joined with '; ', or '' when none could be read.
+	 */
+	private function refund_error_details( $errors ) {
+		if ( is_scalar( $errors ) ) {
+			return (string) $errors;
+		}
+
+		if ( ! is_array( $errors ) ) {
+			return '';
+		}
+
+		$messages = array();
+
+		foreach ( $errors as $error ) {
+			if ( is_array( $error ) && isset( $error['message'] ) && is_scalar( $error['message'] ) ) {
+				$messages[] = (string) $error['message'];
+				continue;
+			}
+
+			if ( is_scalar( $error ) ) {
+				$messages[] = (string) $error;
+			}
+		}
+
+		return implode( '; ', array_filter( $messages ) );
 	}
 
 	/**
@@ -2610,7 +3436,11 @@ class Chip_Woocommerce_Gateway extends WC_Payment_Gateway {
 			return;
 		}
 
-		$this->get_lock( $renewal_order_id );
+		if ( ! $this->get_lock( $renewal_order_id ) ) {
+			$renewal_order->update_status( 'failed' );
+			$renewal_order->add_order_note( __( 'Automatic charge skipped: another request is processing this order.', 'chip-for-woocommerce' ) );
+			return;
+		}
 
 		$charge_payment = $chip->charge_payment( $payment['id'], array( 'recurring_token' => $token->get_token() ) );
 
@@ -2637,7 +3467,7 @@ class Chip_Woocommerce_Gateway extends WC_Payment_Gateway {
 		}
 
 		/* translators: %1$s: Payment token ID */
-		$renewal_order->add_order_note( sprintf( __( 'Token ID: %1$s', 'chip-for-woocommerce' ), $token->get_token() ) );
+		$renewal_order->add_order_note( sprintf( __( 'Token ID: %1$s', 'chip-for-woocommerce' ), $this->mask_payment_token( $token->get_token() ) ) );
 
 		$this->release_lock( $renewal_order_id );
 	}
@@ -2648,7 +3478,7 @@ class Chip_Woocommerce_Gateway extends WC_Payment_Gateway {
 	 * Supports both MySQL (GET_LOCK) and PostgreSQL (pg_advisory_lock).
 	 *
 	 * @param int $order_id Order ID.
-	 * @return void
+	 * @return bool True when the lock is held.
 	 */
 	public function get_lock( $order_id ) {
 		global $wpdb;
@@ -2659,11 +3489,15 @@ class Chip_Woocommerce_Gateway extends WC_Payment_Gateway {
 			// PostgreSQL advisory lock using order_id as key.
 			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching
 			$wpdb->query( $wpdb->prepare( 'SELECT pg_advisory_lock(%d)', $order_id ) );
-		} else {
-			// MySQL named lock with 15 second timeout.
-			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching
-			$wpdb->query( $wpdb->prepare( 'SELECT GET_LOCK(%s, 15)', 'chip_payment_' . $order_id ) );
+			return true;
 		}
+
+		// MySQL named lock with 15 second timeout. A timeout returns 0; the
+		// caller must not change the order while another request holds it.
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching
+		$result = $wpdb->get_var( $wpdb->prepare( 'SELECT GET_LOCK(%s, 15)', 'chip_payment_' . $order_id ) );
+
+		return '1' === (string) $result;
 	}
 
 	/**
@@ -2716,6 +3550,26 @@ class Chip_Woocommerce_Gateway extends WC_Payment_Gateway {
 	}
 
 	/**
+	 * Mask a reusable payment token before writing it to an order note.
+	 *
+	 * Order notes are readable by roles that should not receive a token that
+	 * can be charged again.
+	 *
+	 * @param string $token Token value.
+	 * @return string
+	 */
+	protected function mask_payment_token( $token ) {
+		$token  = (string) $token;
+		$length = strlen( $token );
+
+		if ( $length <= 4 ) {
+			return '****';
+		}
+
+		return str_repeat( '*', $length - 4 ) . substr( $token, -4 );
+	}
+
+	/**
 	 * Store recurring token for user.
 	 *
 	 * @param array $payment Payment data from CHIP.
@@ -2733,10 +3587,22 @@ class Chip_Woocommerce_Gateway extends WC_Payment_Gateway {
 			$chip_token_ids = array();
 		}
 
-		$chip_tokenized_purchase_id = $payment['id'];
+		// A capture answer does not carry the token fields a checkout purchase
+		// carries. Read them defensively and refuse to build a card token with
+		// no card data instead of saving an empty one.
+		$chip_tokenized_purchase_id = isset( $payment['id'] ) ? (string) $payment['id'] : '';
 
-		if ( ! $payment['is_recurring_token'] ) {
-			$chip_tokenized_purchase_id = $payment['recurring_token'];
+		if ( empty( $payment['is_recurring_token'] ) ) {
+			$chip_tokenized_purchase_id = isset( $payment['recurring_token'] ) ? (string) $payment['recurring_token'] : '';
+		}
+
+		$extra = isset( $payment['transaction_data']['extra'] ) && is_array( $payment['transaction_data']['extra'] )
+			? $payment['transaction_data']['extra']
+			: array();
+
+		if ( '' === $chip_tokenized_purchase_id || empty( $extra['masked_pan'] ) || empty( $extra['card_brand'] ) ) {
+			$this->api()->log_info( 'recurring token not stored: the payment carries no card data.' );
+			return false;
 		}
 
 		foreach ( $chip_token_ids as $purchase_id => $token_id ) {
@@ -2751,19 +3617,19 @@ class Chip_Woocommerce_Gateway extends WC_Payment_Gateway {
 		$token = new WC_Payment_Token_CC();
 		$token->set_token( $chip_tokenized_purchase_id );
 		$token->set_gateway_id( $this->id );
-		$token->set_card_type( $payment['transaction_data']['extra']['card_brand'] );
-		$token->set_last4( substr( $payment['transaction_data']['extra']['masked_pan'], -4 ) );
-		$token->set_expiry_month( $payment['transaction_data']['extra']['expiry_month'] );
-		$token->set_expiry_year( '20' . $payment['transaction_data']['extra']['expiry_year'] );
+		$token->set_card_type( $extra['card_brand'] );
+		$token->set_last4( substr( $extra['masked_pan'], -4 ) );
+		$token->set_expiry_month( isset( $extra['expiry_month'] ) ? $extra['expiry_month'] : '' );
+		$token->set_expiry_year( '20' . ( isset( $extra['expiry_year'] ) ? $extra['expiry_year'] : '' ) );
 		$token->set_user_id( $user_id );
 
 		/**
 		 * Store optional card data for later use-case
 		 */
-		$token->add_meta_data( 'cardholder_name', $payment['transaction_data']['extra']['cardholder_name'] );
-		$token->add_meta_data( 'card_issuer_country', $payment['transaction_data']['extra']['card_issuer_country'] );
-		$token->add_meta_data( 'masked_pan', $payment['transaction_data']['extra']['masked_pan'] );
-		$token->add_meta_data( 'card_type', $payment['transaction_data']['extra']['card_type'] );
+		$token->add_meta_data( 'cardholder_name', isset( $extra['cardholder_name'] ) ? $extra['cardholder_name'] : '' );
+		$token->add_meta_data( 'card_issuer_country', isset( $extra['card_issuer_country'] ) ? $extra['card_issuer_country'] : '' );
+		$token->add_meta_data( 'masked_pan', $extra['masked_pan'] );
+		$token->add_meta_data( 'card_type', isset( $extra['card_type'] ) ? $extra['card_type'] : '' );
 		if ( $token->save() ) {
 			$chip_token_ids[ $chip_tokenized_purchase_id ] = $token->get_id();
 			update_user_meta( $user_id, '_' . $this->id . '_client_token_ids', $chip_token_ids );
@@ -2836,6 +3702,10 @@ class Chip_Woocommerce_Gateway extends WC_Payment_Gateway {
 
 		WC()->session->set( 'chip_preauthorize', $payment['id'] );
 
+		// Remember which customer this token purchase was created for, so the callback
+		// can check that the purchase it carries is the one this site started.
+		set_transient( 'chip_token_purchase_' . $payment['id'], get_current_user_id(), 604800 );
+
 		return array(
 			'result'   => 'redirect',
 			'redirect' => $payment['checkout_url'],
@@ -2904,7 +3774,12 @@ class Chip_Woocommerce_Gateway extends WC_Payment_Gateway {
 	 * @return void
 	 */
 	public function payment_complete( $order, $payment ) {
-		if ( $payment['is_recurring_token'] || ! empty( $payment['recurring_token'] ) ) {
+		// Not every payload that reaches this method comes from the checkout
+		// purchase: a capture answer only carries the fields the capture
+		// endpoint returns, and an old stored payload may predate a field.
+		// Read every flag defensively so completion cannot fail after the
+		// gateway has already moved the money.
+		if ( ! empty( $payment['is_recurring_token'] ) || ! empty( $payment['recurring_token'] ) ) {
 			$token = $this->store_recurring_token( $payment, $order->get_user_id() );
 			if ( $token ) {
 				$this->add_payment_token( $order->get_id(), $token );
@@ -2916,11 +3791,21 @@ class Chip_Woocommerce_Gateway extends WC_Payment_Gateway {
 
 		/* translators: %s: Transaction ID */
 		$order->add_order_note( sprintf( __( 'Payment Successful. Transaction ID: %s', 'chip-for-woocommerce' ), $payment['id'] ) );
+		// The payment is captured or charged, so a hold-expired marker from an
+		// earlier authorization no longer describes this order. Clear the
+		// capture grant too: a paid order must not offer a second capture.
+		$order->delete_meta_data( '_chip_hold_expired' );
+		$order->delete_meta_data( '_chip_can_void' );
+		$order->delete_meta_data( '_chip_hold_timestamp' );
+
+		// Pre-orders with a delayed capture reach this method only after the
+		// capture succeeds; the hold path stores the grant instead, so clearing
+		// it here does not remove a release that still has to be actioned.
 		$this->store_purchase_meta( $order, $payment, $order_payment_method );
 		$order->payment_complete( $payment['id'] );
 		$order->save();
 
-		if ( true === $payment['is_test'] ) {
+		if ( ! empty( $payment['is_test'] ) ) {
 			/* translators: %s: Purchase ID */
 			$order->add_order_note( sprintf( __( 'The payment (%s) made in test mode where it does not involve real payment.', 'chip-for-woocommerce' ), $payment['id'] ) );
 		}
@@ -2986,7 +3871,9 @@ class Chip_Woocommerce_Gateway extends WC_Payment_Gateway {
 	 * @return void
 	 */
 	public function check_order_status( $purchase_id, $order_id, $attempt ) {
-		$this->get_lock( $order_id );
+		if ( ! $this->get_lock( $order_id ) ) {
+			return;
+		}
 
 		// Clear post cache to ensure fresh data is retrieved when object cache is configured.
 		// Note: This covers legacy order storage (posts table). For HPOS (High-Performance Order
@@ -3022,7 +3909,7 @@ class Chip_Woocommerce_Gateway extends WC_Payment_Gateway {
 		}
 
 		if ( 'paid' === $payment['status'] ) {
-			$this->payment_complete( $order, $payment );
+			$this->complete_payment_if_amount_matches( $order, $payment );
 			$this->release_lock( $order_id );
 			return;
 		}
@@ -3041,10 +3928,16 @@ class Chip_Woocommerce_Gateway extends WC_Payment_Gateway {
 			// Use the order's payment method to get the correct meta key (handles legacy orders).
 			$order_payment_method = $order->get_payment_method();
 
+			// A fresh authorization means the hold is valid again, whether or not the
+			// order was already on-hold when it arrived, so the expired marker must
+			// not survive it. The branches below record the new hold itself.
+			$order->delete_meta_data( '_chip_hold_expired' );
+
 			// Check if this is a pre-order with delayed capture.
 			if ( $this->order_contains_pre_order( $order ) ) {
 				$this->store_purchase_meta( $order, $payment, $order_payment_method );
 				$order->update_meta_data( '_chip_can_void', 'yes' );
+				$order->delete_meta_data( '_chip_hold_expired' );
 				$order->update_meta_data( '_chip_hold_timestamp', time() );
 				$order->set_transaction_id( $payment['id'] );
 				$order->save();
@@ -3052,6 +3945,7 @@ class Chip_Woocommerce_Gateway extends WC_Payment_Gateway {
 			} elseif ( ! $order->has_status( 'on-hold' ) ) {
 				$this->store_purchase_meta( $order, $payment, $order_payment_method );
 				$order->update_meta_data( '_chip_can_void', 'yes' );
+				$order->delete_meta_data( '_chip_hold_expired' );
 				$order->update_meta_data( '_chip_hold_timestamp', time() );
 				$order->set_transaction_id( $payment['id'] );
 				/* translators: %s: Transaction ID */
@@ -3457,7 +4351,7 @@ class Chip_Woocommerce_Gateway extends WC_Payment_Gateway {
 				return $this->build_explicit_dnqr_url( $url );
 			}
 			if ( 'crypto_coin' === $value ) {
-				return $url . '?preferred=crypto_coin';
+				return $this->append_query( $url, 'preferred=crypto_coin' );
 			}
 			if ( 'mpgs_google_pay' === $value || 'mpgs_apple_pay' === $value ) {
 				// Google Pay / Apple Pay are wallet methods handled on the
@@ -3465,7 +4359,7 @@ class Chip_Woocommerce_Gateway extends WC_Payment_Gateway {
 				// may be a direct_post_url for card-only whitelists, which
 				// cannot carry a ?preferred= parameter).
 				$base = isset( $payment['checkout_url'] ) && ! empty( $payment['checkout_url'] ) ? $payment['checkout_url'] : $url;
-				return $base . '?preferred=' . $value;
+				return $this->append_query( $base, 'preferred=' . rawurlencode( $value ) );
 			}
 			if ( 'card' === $value ) {
 				// On order-pay the card form is not rendered and direct-post is
@@ -3474,7 +4368,7 @@ class Chip_Woocommerce_Gateway extends WC_Payment_Gateway {
 				// customer enters their card details on CHIP's page.
 				if ( is_wc_endpoint_url( 'order-pay' ) ) {
 					$base = isset( $payment['checkout_url'] ) && ! empty( $payment['checkout_url'] ) ? $payment['checkout_url'] : $url;
-					return $base . '?preferred=card';
+					return $this->append_query( $base, 'preferred=card' );
 				}
 				return $url;
 			}
@@ -3488,14 +4382,35 @@ class Chip_Woocommerce_Gateway extends WC_Payment_Gateway {
 		[ $type, $code ] = explode( ':', $value, 2 );
 		switch ( $type ) {
 			case 'fpx':
-				return $url . '?preferred=fpx&fpx_bank_code=' . rawurlencode( $code );
+				return $this->append_query( $url, 'preferred=fpx&fpx_bank_code=' . rawurlencode( $code ) );
 			case 'fpx_b2b1':
-				return $url . '?preferred=fpx_b2b1&fpx_bank_code=' . rawurlencode( $code );
+				return $this->append_query( $url, 'preferred=fpx_b2b1&fpx_bank_code=' . rawurlencode( $code ) );
 			case 'razer':
 				return $this->build_razer_url( $url, $code );
 		}
 		return $url;
 		// phpcs:enable WordPress.Security.NonceVerification.Missing
+	}
+
+	/**
+	 * Append a query string to a URL without creating a second '?'.
+	 *
+	 * Redirect URLs can already carry query parameters (the gateway adds its
+	 * own, and order-pay URLs often do), so a blind $url . '?…' produces a
+	 * broken URL with two question marks.
+	 *
+	 * @param string $url   Base URL.
+	 * @param string $query Query string without the leading separator.
+	 * @return string URL with the query appended.
+	 */
+	private function append_query( $url, $query ) {
+		if ( '' === (string) $query ) {
+			return $url;
+		}
+
+		$separator = ( false === strpos( $url, '?' ) ) ? '?' : '&';
+
+		return $url . $separator . $query;
 	}
 
 	/**
@@ -3585,7 +4500,7 @@ class Chip_Woocommerce_Gateway extends WC_Payment_Gateway {
 		if ( ! isset( $map[ $display_name ] ) || '' === $map[ $display_name ] ) {
 			return $url;
 		}
-		return $url . '?preferred=' . rawurlencode( $map[ $display_name ] ) . '&razer_bank_code=' . rawurlencode( $display_name );
+		return $this->append_query( $url, 'preferred=' . rawurlencode( $map[ $display_name ] ) . '&razer_bank_code=' . rawurlencode( $display_name ) );
 	}
 
 	/**
@@ -3593,8 +4508,10 @@ class Chip_Woocommerce_Gateway extends WC_Payment_Gateway {
 	 *
 	 * Returns 'shopee_pay' (modern, priority) or 'razer_shopeepay' (legacy
 	 * fallback) when the configured whitelist intersects SHOPEE_GROUP and
-	 * the resolver has populated $this->resolved_shopee_group. Falls back
-	 * to 'razer_shopeepay' defensively when the resolver has not run.
+	 * the resolver has populated $this->resolved_shopee_group. When the
+	 * resolver has not run, prefer the modern identifier: the legacy
+	 * 'razer_shopeepay' value is only a fallback the resolver chooses when
+	 * the brand does not expose 'shopee_pay'.
 	 *
 	 * @return string 'shopee_pay' | 'razer_shopeepay' | ''
 	 */
@@ -3603,8 +4520,16 @@ class Chip_Woocommerce_Gateway extends WC_Payment_Gateway {
 		if ( count( array_intersect( $whitelist, self::SHOPEE_GROUP ) ) === 0 ) {
 			return '';
 		}
-		$resolved = ! empty( $this->resolved_shopee_group ) ? $this->resolved_shopee_group : self::SHOPEE_GROUP;
-		return ! empty( $resolved ) ? $resolved[0] : '';
+		if ( ! empty( $this->resolved_shopee_group ) ) {
+			return (string) $this->resolved_shopee_group[0];
+		}
+
+		// Deliberately not the same policy as build_explicit_dnqr_url(): the gateway
+		// honours ?preferred=shopee_pay on every brand, so naming the modern
+		// identifier is safe without a resolver result. DuitNow QR has no such
+		// guarantee - 'dnqr' and 'duitnow_qr' are not interchangeable on every
+		// brand - so that path leaves the URL untouched instead.
+		return 'shopee_pay';
 	}
 
 	/**
@@ -3615,7 +4540,7 @@ class Chip_Woocommerce_Gateway extends WC_Payment_Gateway {
 	 */
 	private function build_dnqr_url( $url ) {
 		$preferred = $this->get_duitnow_qr_preferred();
-		return '' === $preferred ? $url : $url . '?preferred=' . $preferred;
+		return '' === $preferred ? $url : $this->append_query( $url, 'preferred=' . rawurlencode( $preferred ) );
 	}
 
 	/**
@@ -3628,13 +4553,27 @@ class Chip_Woocommerce_Gateway extends WC_Payment_Gateway {
 	 * applies to the zero-click DuitNow QR-only flow (Gateway 6); a customer
 	 * who actively chooses DuitNow QR expects to be sent straight to it.
 	 *
+	 * When the resolver has not run there is no safe identifier to name: the
+	 * legacy 'duitnow_qr' and the modern 'dnqr' are not interchangeable on
+	 * every brand. Return the URL untouched in that case instead of guessing
+	 * one and sending the payer to a method the brand may not have.
+	 *
 	 * @param string $url Base redirect URL.
 	 * @return string URL with the ?preferred=dnqr|duitnow_qr suffix.
 	 */
 	private function build_explicit_dnqr_url( $url ) {
-		$resolved  = ! empty( $this->resolved_dnqr_group ) ? $this->resolved_dnqr_group : array( 'dnqr' );
-		$preferred = in_array( 'dnqr', $resolved, true ) ? 'dnqr' : ( $resolved[0] ?? 'dnqr' );
-		return $url . '?preferred=' . $preferred;
+		if ( empty( $this->resolved_dnqr_group ) ) {
+			// No resolver result means there is no safe identifier to name:
+			// the legacy 'duitnow_qr' and the modern 'dnqr' are not
+			// interchangeable on every brand. Leave the URL untouched instead
+			// of sending the payer to a method the brand may not have.
+			return $url;
+		}
+
+		$resolved  = $this->resolved_dnqr_group;
+		$preferred = in_array( 'dnqr', $resolved, true ) ? 'dnqr' : (string) ( $resolved[0] ?? '' );
+
+		return '' === $preferred ? $url : $this->append_query( $url, 'preferred=' . rawurlencode( $preferred ) );
 	}
 
 	/**
@@ -3646,7 +4585,7 @@ class Chip_Woocommerce_Gateway extends WC_Payment_Gateway {
 	 */
 	protected function maybe_atome_redirect( $url ) {
 		if ( $this->is_atome_gateway() ) {
-			return $url . '?preferred=razer_atome&razer_bank_code=Atome';
+			return $this->append_query( $url, 'preferred=razer_atome&razer_bank_code=Atome' );
 		}
 		return $url;
 	}
@@ -3867,6 +4806,8 @@ class Chip_Woocommerce_Gateway extends WC_Payment_Gateway {
 
 		WC()->session->set( 'chip_payment_method_change_' . $order_id, $payment['id'] );
 
+		$this->remember_payment_method_change_purchase( $order_id, $payment );
+
 		$redirect_url = $payment['checkout_url'];
 
 		if ( is_array( $payment['payment_method_whitelist'] ) && ! empty( $payment['payment_method_whitelist'] ) ) {
@@ -3942,7 +4883,7 @@ class Chip_Woocommerce_Gateway extends WC_Payment_Gateway {
 		$subscription = new WC_Subscription( $subscription_id );
 
 		if ( ! $payment_id && isset( $_SERVER['HTTP_X_SIGNATURE'] ) ) {
-			$content   = file_get_contents( 'php://input' );
+			$content   = $this->read_callback_body();
 			$signature = isset( $_SERVER['HTTP_X_SIGNATURE'] ) ? sanitize_text_field( wp_unslash( $_SERVER['HTTP_X_SIGNATURE'] ) ) : '';
 
 			// phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.obfuscation_base64_decode -- Required to decode RSA signature from payment gateway for verification.
@@ -3957,7 +4898,11 @@ class Chip_Woocommerce_Gateway extends WC_Payment_Gateway {
 		} elseif ( $payment_id ) {
 			$payment = $this->api()->get_payment( $payment_id );
 		} else {
-			wp_die( esc_html__( 'Unexpected response', 'chip-for-woocommerce' ) );
+			// Same as above: a return with nothing to process is a retry, not an
+			// error page. The subscription is already loaded here.
+			wc_add_notice( __( 'We could not find the payment for this request. Please try again.', 'chip-for-woocommerce' ), 'error' );
+			wp_safe_redirect( $subscription->get_view_order_url() );
+			exit;
 		}
 
 		if ( 'preauthorized' !== $payment['status'] ) {
@@ -3967,7 +4912,31 @@ class Chip_Woocommerce_Gateway extends WC_Payment_Gateway {
 			exit;
 		}
 
-		$this->get_lock( $payment_id );
+		$lock_id = $subscription_id;
+
+		if ( ! $this->get_lock( $lock_id ) ) {
+			wp_die(
+				esc_html__( 'Another request is processing this subscription. Please try again.', 'chip-for-woocommerce' ),
+				'',
+				array( 'response' => 503 )
+			);
+		}
+
+		$purchase_check = $this->validate_payment_method_change_purchase( $payment, $subscription_id, $payment_id );
+
+		if ( is_wp_error( $purchase_check ) ) {
+			$this->log_order_info( 'payment method change rejected: ' . $purchase_check->get_error_message(), $subscription );
+			$this->release_lock( $lock_id );
+			wp_die( esc_html( $purchase_check->get_error_message() ), '', array( 'response' => 400 ) );
+		}
+
+		$reference_check = $this->validate_callback_reference( $payment, $subscription_id );
+
+		if ( is_wp_error( $reference_check ) ) {
+			$this->log_order_info( 'payment method change rejected: ' . $reference_check->get_error_message(), $subscription );
+			$this->release_lock( $lock_id );
+			wp_die( esc_html( $reference_check->get_error_message() ), '', array( 'response' => 400 ) );
+		}
 
 		$token = $this->store_recurring_token( $payment, $subscription->get_user_id() );
 		if ( $token ) {
@@ -4001,7 +4970,7 @@ class Chip_Woocommerce_Gateway extends WC_Payment_Gateway {
 			}
 		}
 
-		$this->release_lock( $payment_id );
+		$this->release_lock( $lock_id );
 
 		wp_safe_redirect( $subscription->get_view_order_url() );
 		exit;
@@ -4019,38 +4988,111 @@ class Chip_Woocommerce_Gateway extends WC_Payment_Gateway {
 			return;
 		}
 
+		if ( ! $subscription ) {
+			return;
+		}
+
 		$payment_token_key   = "wc-{$this->id}-payment-token";
 		$payment_token_value = isset( $_POST[ $payment_token_key ] ) ? sanitize_text_field( wp_unslash( $_POST[ $payment_token_key ] ) ) : '';
 
-		if ( ! empty( $payment_token_value ) && 'new' !== $payment_token_value ) {
-			$token_id = wc_clean( $payment_token_value );
+		if ( empty( $payment_token_value ) || 'new' === $payment_token_value ) {
+			return;
+		}
 
-			$this->add_payment_token( $subscription->get_id(), WC_Payment_Tokens::get( $token_id ) );
+		$token = WC_Payment_Tokens::get( absint( $payment_token_value ) );
 
-			$update_all = isset( $_POST['update_all_subscriptions_payment_method'] ) ? sanitize_text_field( wp_unslash( $_POST['update_all_subscriptions_payment_method'] ) ) : '';
-			if ( $update_all ) {
-				$subscription_ids = WCS_Customer_Store::instance()->get_users_subscription_ids( $subscription->get_customer_id() );
-				foreach ( $subscription_ids as $subscription_id ) {
-					// Skip the subscription providing the new payment meta.
-					if ( $subscription->get_id() === $subscription_id ) {
-						continue;
-					}
+		// The posted token id is untrusted input, so the card has to belong to
+		// this subscription's customer and to this gateway instance.
+		if ( ! $this->is_token_attachable_to_subscription( $subscription, $token ) ) {
+			// Leave the subscription on its current payment method: it must not
+			// move to this gateway without a card to charge.
+			$this->rejected_payment_method_change = true;
+			add_filter( 'woocommerce_subscriptions_update_payment_via_pay_shortcode', array( $this, 'skip_payment_method_change_for_rejected_token' ), 10, 3 );
+			wc_add_notice( __( 'The saved card selected cannot be used for this subscription. Please choose another card or add a new card.', 'chip-for-woocommerce' ), 'error' );
+			$this->log_order_info( 'change payment method refused: the selected saved card is not available for this subscription', $subscription );
+			return;
+		}
 
-					$user_subscription = wcs_get_subscription( $subscription_id );
-					// Skip if subscription's current payment method is not supported.
-					if ( ! $user_subscription->payment_method_supports( 'subscription_cancellation' ) ) {
-						continue;
-					}
+		$this->add_payment_token( $subscription->get_id(), $token );
 
-					// Skip if there are no remaining payments || the subscription is not current.
-					if ( $user_subscription->get_time( 'next_payment' ) <= 0 || ! $user_subscription->has_status( array( 'active', 'on-hold' ) ) ) {
-						continue;
-					}
-
-					$this->add_payment_token( $user_subscription->get_id(), WC_Payment_Tokens::get( $token_id ) );
+		$update_all = isset( $_POST['update_all_subscriptions_payment_method'] ) ? sanitize_text_field( wp_unslash( $_POST['update_all_subscriptions_payment_method'] ) ) : '';
+		if ( $update_all ) {
+			$subscription_ids = WCS_Customer_Store::instance()->get_users_subscription_ids( $subscription->get_customer_id() );
+			foreach ( $subscription_ids as $subscription_id ) {
+				// Skip the subscription providing the new payment meta.
+				if ( $subscription->get_id() === $subscription_id ) {
+					continue;
 				}
+
+				$user_subscription = wcs_get_subscription( $subscription_id );
+				// Skip if subscription's current payment method is not supported.
+				if ( ! $user_subscription->payment_method_supports( 'subscription_cancellation' ) ) {
+					continue;
+				}
+
+				// Skip if there are no remaining payments || the subscription is not current.
+				if ( $user_subscription->get_time( 'next_payment' ) <= 0 || ! $user_subscription->has_status( array( 'active', 'on-hold' ) ) ) {
+					continue;
+				}
+
+				$this->add_payment_token( $user_subscription->get_id(), $token );
 			}
 		}
+	}
+
+	/**
+	 * Keep WooCommerce Subscriptions from moving the subscription to this
+	 * gateway when the saved card posted with the request was rejected.
+	 *
+	 * @param bool            $allow              Whether to update the payment method.
+	 * @param string          $new_payment_method New payment method id.
+	 * @param WC_Subscription $subscription       Subscription object.
+	 * @return bool
+	 */
+	public function skip_payment_method_change_for_rejected_token( $allow, $new_payment_method = '', $subscription = null ) {
+		if ( $this->rejected_payment_method_change ) {
+			return false;
+		}
+
+		return $allow;
+	}
+
+	/**
+	 * Whether a saved payment token may be attached to a subscription through
+	 * the customer-facing change payment method form.
+	 *
+	 * @param WC_Subscription       $subscription Subscription object.
+	 * @param WC_Payment_Token|null $token      Saved payment token, or null when the posted id did not resolve.
+	 * @return bool
+	 */
+	protected function is_token_attachable_to_subscription( $subscription, $token ) {
+		if ( ! $token ) {
+			return false;
+		}
+
+		$customer_id = absint( $subscription->get_customer_id() );
+
+		// Saved payment tokens always belong to a registered user, so a
+		// subscription without a customer can never legitimately carry one.
+		if ( $customer_id <= 0 ) {
+			return false;
+		}
+
+		// Only the subscription's own customer may drive this form; the nonce
+		// WooCommerce Subscriptions verifies covers the customer, not the card.
+		if ( get_current_user_id() !== $customer_id ) {
+			return false;
+		}
+
+		// The card must belong to the subscription's customer.
+		if ( absint( $token->get_user_id() ) !== $customer_id ) {
+			return false;
+		}
+
+		// auto_charge() matches the subscription's token by exact gateway id, so
+		// a token issued by another CHIP gateway instance (base gateway or a
+		// clone) cannot be charged here. $this->id is this instance's id.
+		return $token->get_gateway_id() === $this->id;
 	}
 
 	/**
@@ -4882,7 +5924,11 @@ class Chip_Woocommerce_Gateway extends WC_Payment_Gateway {
 			return;
 		}
 
-		$this->get_lock( $order->get_id() );
+		if ( ! $this->get_lock( $order->get_id() ) ) {
+			$order->update_status( 'failed' );
+			$order->add_order_note( __( 'Pre-order charge skipped: another request is processing this order.', 'chip-for-woocommerce' ) );
+			return;
+		}
 
 		$charge_payment = $chip->charge_payment( $payment['id'], array( 'recurring_token' => $token->get_token() ) );
 
@@ -4907,7 +5953,7 @@ class Chip_Woocommerce_Gateway extends WC_Payment_Gateway {
 		}
 
 		/* translators: %1$s: Token ID */
-		$order->add_order_note( sprintf( __( 'Token ID: %1$s', 'chip-for-woocommerce' ), $token->get_token() ) );
+		$order->add_order_note( sprintf( __( 'Token ID: %1$s', 'chip-for-woocommerce' ), $this->mask_payment_token( $token->get_token() ) ) );
 
 		$this->release_lock( $order->get_id() );
 	}
