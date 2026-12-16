@@ -998,6 +998,26 @@ class Chip_Woocommerce_Gateway extends WC_Payment_Gateway {
 
 		if ( ! $order ) {
 			$this->release_lock( $order_id );
+
+			// An unsigned request is a browser, not the gateway. Answer it
+			// exactly like the failed ownership check below: a different body
+			// or status here would let an outsider tell which order ids exist.
+			if ( ! isset( $_SERVER['HTTP_X_SIGNATURE'] ) ) {
+				$this->refuse_callback_visitor();
+			}
+
+			// A signature that does not verify is a probe wearing the
+			// gateway's header. Answer it the way the real signature check
+			// answers the same header on an existing order.
+			$content   = $this->read_callback_body( $order_id );
+			$signature = isset( $_SERVER['HTTP_X_SIGNATURE'] ) ? sanitize_text_field( wp_unslash( $_SERVER['HTTP_X_SIGNATURE'] ) ) : '';
+
+			// phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.obfuscation_base64_decode -- Required to decode RSA signature from payment gateway for verification.
+			if ( openssl_verify( $content, base64_decode( $signature ), $this->get_public_key(), 'sha256WithRSAEncryption' ) !== 1 ) {
+				wp_die( esc_html__( 'Success callback failed to be processed due to failure in verification.', 'chip-for-woocommerce' ) );
+			}
+
+			// Signed by the gateway for an order this site does not have.
 			wp_die( esc_html__( 'Order not found', 'chip-for-woocommerce' ) );
 		}
 
@@ -1007,20 +1027,7 @@ class Chip_Woocommerce_Gateway extends WC_Payment_Gateway {
 		// Signed callbacks come from the gateway and are exempt.
 		if ( ! $this->callback_request_owns_order( $order ) ) {
 			$this->release_lock( $order_id );
-
-			// The visitor may not have a session cookie yet; set it so the
-			// notice survives the redirect and the message is actually shown.
-			if ( function_exists( 'WC' ) && WC()->session && method_exists( WC()->session, 'set_customer_session_cookie' ) ) {
-				WC()->session->set_customer_session_cookie( true );
-			}
-
-			wc_add_notice(
-				__( 'Please use the order link from your confirmation email to view this order.', 'chip-for-woocommerce' ),
-				'error'
-			);
-			$shop_url = function_exists( 'wc_get_page_permalink' ) ? wc_get_page_permalink( 'shop' ) : '';
-			wp_safe_redirect( $shop_url ? $shop_url : home_url( '/' ) );
-			exit;
+			$this->refuse_callback_visitor();
 		}
 
 		$this->log_order_info( 'received success callback', $order );
@@ -1254,6 +1261,51 @@ class Chip_Woocommerce_Gateway extends WC_Payment_Gateway {
 		}
 
 		return false;
+	}
+
+	/**
+	 * Send an unsigned callback visitor back to the shop with a notice.
+	 *
+	 * Shared by the "no such order" and the "not your order" paths: when the two
+	 * answers differ, an outsider can tell a real order id from an invented one
+	 * by the response alone. Ends the request.
+	 *
+	 * @return void
+	 */
+	protected function refuse_callback_visitor() {
+		// The visitor may not have a session cookie yet; set it so the
+		// notice survives the redirect and the message is actually shown.
+		if ( function_exists( 'WC' ) && WC()->session && method_exists( WC()->session, 'set_customer_session_cookie' ) ) {
+			WC()->session->set_customer_session_cookie( true );
+		}
+
+		wc_add_notice(
+			__( 'Please use the order link from your confirmation email to view this order.', 'chip-for-woocommerce' ),
+			'error'
+		);
+		$shop_url = function_exists( 'wc_get_page_permalink' ) ? wc_get_page_permalink( 'shop' ) : '';
+		wp_safe_redirect( $shop_url ? $shop_url : home_url( '/' ) );
+		exit;
+	}
+
+	/**
+	 * Send an unsigned payment-method-change visitor back to the shop.
+	 *
+	 * Both the "no such subscription" and the "no payment to process" paths end
+	 * here, so the reply cannot be used to tell a subscription id from an
+	 * invented one. Ends the request.
+	 *
+	 * @return void
+	 */
+	protected function refuse_subscription_visitor() {
+		if ( function_exists( 'WC' ) && WC()->session && method_exists( WC()->session, 'set_customer_session_cookie' ) ) {
+			WC()->session->set_customer_session_cookie( true );
+		}
+
+		wc_add_notice( __( 'We could not find the payment for this request. Please try again.', 'chip-for-woocommerce' ), 'error' );
+		$shop_url = function_exists( 'wc_get_page_permalink' ) ? wc_get_page_permalink( 'shop' ) : '';
+		wp_safe_redirect( $shop_url ? $shop_url : home_url( '/' ) );
+		exit;
 	}
 
 	/**
@@ -2695,11 +2747,39 @@ class Chip_Woocommerce_Gateway extends WC_Payment_Gateway {
 			$token    = WC_Payment_Tokens::get( $token_id );
 			// phpcs:enable WordPress.Security.NonceVerification.Missing
 
-			if ( $token ) {
-				if ( $token->get_user_id() !== $user_id ) {
-					return array( 'result' => 'failure' );
-				}
+			if ( ! $token ) {
+				// The saved card no longer exists (removed in another tab, or a
+				// stale id). Fall back to the CHIP payment page: charging with
+				// a null token was a fatal error, and the order is still payable.
+				//
+				// Clear the posted id as well. bypass_chip() and the card-only
+				// handling read the POST key directly, so a stale key left
+				// behind would make one part of the flow treat this request as
+				// a saved-card charge and another as a new card.
+				$token_id = '';
+				unset( $_POST[ $payment_token_key ], $_POST['token'] );
 
+				// The dropdown says "card" next to a saved card. Left in place,
+				// the card-only narrowing below would treat this as a card
+				// selection and the gateway would hand back a direct_post_url
+				// for a form the customer never filled. Clear the selection so
+				// the payer lands on the CHIP payment page instead.
+				unset(
+					$_POST[ $this->chip_payment_method_field() ],
+					$_POST[ $this->chip_payment_method_field() . '_hidden' ],
+					$_POST['chip_payment_method']
+				);
+
+				wc_add_notice( __( 'The saved card is no longer available. Please choose another payment method.', 'chip-for-woocommerce' ), 'notice' );
+			} elseif ( ! $this->token_belongs_to_customer( $token, $user_id ) ) {
+				wc_add_notice( __( 'The saved card selected cannot be used for this payment method. Please choose another card or add a new card.', 'chip-for-woocommerce' ), 'error' );
+				return array( 'result' => 'failure' );
+			} elseif ( $token->get_gateway_id() !== $this->id ) {
+				// A token issued by another gateway instance (another CHIP clone
+				// or another payment plugin) is not a CHIP recurring token.
+				wc_add_notice( __( 'The saved card selected cannot be used for this payment method. Please choose another card or add a new card.', 'chip-for-woocommerce' ), 'error' );
+				return array( 'result' => 'failure' );
+			} else {
 				$this->add_payment_token( $order->get_id(), $token );
 			}
 		}
@@ -3326,6 +3406,35 @@ class Chip_Woocommerce_Gateway extends WC_Payment_Gateway {
 			return;
 		}
 
+		// Pick the card this order may be charged with: it has to come from
+		// this gateway and belong to the order's customer. A token left on an
+		// order by an older version — or copied in by an import — can belong to
+		// a different customer, and charging it takes the money off their card.
+		// Selecting here (before create_payment(), which needs no token) keeps
+		// a refused charge from leaving an unused purchase on the order.
+		$token       = null;
+		$other_owner = false;
+		foreach ( $tokens as $t ) {
+			if ( $t->get_gateway_id() !== $this->id ) {
+				continue;
+			}
+			if ( $this->token_belongs_to_customer( $t, $renewal_order->get_customer_id() ) ) {
+				$token = $t;
+				break;
+			}
+			$other_owner = true;
+		}
+
+		if ( ! $token || empty( $token->get_token() ) ) {
+			$renewal_order->update_status( 'failed' );
+			$renewal_order->add_order_note(
+				$other_owner
+					? __( 'Automatic charge skipped: the saved card belongs to a different customer.', 'chip-for-woocommerce' )
+					: __( 'No card token matching this gateway is available to charge.', 'chip-for-woocommerce' )
+			);
+			return;
+		}
+
 		$callback_url = add_query_arg( array( 'id' => $renewal_order_id ), WC()->api_request_url( $this->id ) );
 		if ( defined( 'CHIP_WOOCOMMERCE_OLD_URL_SCHEME' ) && CHIP_WOOCOMMERCE_OLD_URL_SCHEME === true ) {
 			$callback_url = home_url( '/?wc-api=' . get_class( $this ) . '&id=' . $renewal_order_id );
@@ -3416,25 +3525,6 @@ class Chip_Woocommerce_Gateway extends WC_Payment_Gateway {
 			do_action( 'wc_' . $this->id . '_chip_purchase', $payment, $renewal_order_id );
 		}
 		do_action( 'chip_' . $this->id . '_chip_purchase', $payment, $renewal_order_id );
-
-		$token = new WC_Payment_Token_CC();
-		foreach ( $tokens as $key => $t ) {
-			if ( $t->get_gateway_id() === $this->id ) {
-				$token = $t;
-				break;
-			}
-		}
-
-		// Guard: if no token matches this gateway (e.g. a legacy renewal
-		// order still holding a token from a different CHIP clone), charging
-		// with an empty token would fail with a confusing "Invalid or
-		// inactive recurring token" error. Fail fast with a clear note.
-		// No lock has been acquired yet at this point.
-		if ( empty( $token->get_token() ) ) {
-			$renewal_order->update_status( 'failed' );
-			$renewal_order->add_order_note( __( 'No card token matching this gateway is available to charge.', 'chip-for-woocommerce' ) );
-			return;
-		}
 
 		if ( ! $this->get_lock( $renewal_order_id ) ) {
 			$renewal_order->update_status( 'failed' );
@@ -3758,6 +3848,15 @@ class Chip_Woocommerce_Gateway extends WC_Payment_Gateway {
 		$token = WC_Payment_Tokens::get( current( $token_ids ) );
 
 		if ( empty( $token ) ) {
+			return;
+		}
+
+		// The renewal order handed here can still hold a token from an older
+		// version — one that belongs to another customer, or to another gateway.
+		// It must not become the subscription's card. Leave a note so support
+		// can tell a refused card from a hook that never fired.
+		if ( $token->get_gateway_id() !== $this->id || ! $this->token_belongs_to_customer( $token, $subscription->get_customer_id() ) ) {
+			$renewal_order->add_order_note( __( 'The saved card on this renewal order was not moved to the subscription: it belongs to a different customer or gateway.', 'chip-for-woocommerce' ) );
 			return;
 		}
 
@@ -4879,6 +4978,22 @@ class Chip_Woocommerce_Gateway extends WC_Payment_Gateway {
 		$payment_id      = WC()->session->get( 'chip_payment_method_change_' . $subscription_id );
 
 		if ( ! wcs_is_subscription( $subscription_id ) ) {
+			// Unsigned: a browser. Answer it like the "no payment" branch
+			// below so the reply cannot be used to probe which ids are
+			// subscriptions. A signature that does not verify gets the same
+			// answer the verification check gives on a real subscription.
+			if ( ! isset( $_SERVER['HTTP_X_SIGNATURE'] ) ) {
+				$this->refuse_subscription_visitor();
+			}
+
+			$content   = $this->read_callback_body();
+			$signature = isset( $_SERVER['HTTP_X_SIGNATURE'] ) ? sanitize_text_field( wp_unslash( $_SERVER['HTTP_X_SIGNATURE'] ) ) : '';
+
+			// phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.obfuscation_base64_decode -- Required to decode RSA signature from payment gateway for verification.
+			if ( openssl_verify( $content, base64_decode( $signature ), $this->get_public_key(), 'sha256WithRSAEncryption' ) !== 1 ) {
+				wp_die( esc_html__( 'Success callback failed to be processed due to failure in verification.', 'chip-for-woocommerce' ) );
+			}
+
 			wp_die( esc_html__( 'Order is not subscription', 'chip-for-woocommerce' ) );
 		}
 
@@ -4901,10 +5016,9 @@ class Chip_Woocommerce_Gateway extends WC_Payment_Gateway {
 			$payment = $this->api()->get_payment( $payment_id );
 		} else {
 			// Same as above: a return with nothing to process is a retry, not an
-			// error page. The subscription is already loaded here.
-			wc_add_notice( __( 'We could not find the payment for this request. Please try again.', 'chip-for-woocommerce' ), 'error' );
-			wp_safe_redirect( $subscription->get_view_order_url() );
-			exit;
+			// error page — and it is the answer a missing subscription gets too,
+			// so neither reply tells a visitor which subscription ids exist.
+			$this->refuse_subscription_visitor();
 		}
 
 		if ( 'preauthorized' !== $payment['status'] ) {
@@ -5057,6 +5171,34 @@ class Chip_Woocommerce_Gateway extends WC_Payment_Gateway {
 		}
 
 		return $allow;
+	}
+
+	/**
+	 * Whether a saved card belongs to the customer an order or subscription is
+	 * for.
+	 *
+	 * A token can stay attached to an order from an older version, or arrive by
+	 * an import or a copy: charging it — or moving it onto a subscription —
+	 * without this check would take money off someone else's card.
+	 *
+	 * @param WC_Payment_Token|null $token    Saved payment token.
+	 * @param int|string            $owner_id Customer id of the order or subscription.
+	 * @return bool
+	 */
+	protected function token_belongs_to_customer( $token, $owner_id ) {
+		if ( ! $token || ! is_callable( array( $token, 'get_user_id' ) ) ) {
+			return false;
+		}
+
+		$owner_id = absint( $owner_id );
+
+		// Saved cards belong to registered customers: a guest order (0) and a
+		// token with user id 0 would otherwise match each other.
+		if ( $owner_id <= 0 ) {
+			return false;
+		}
+
+		return absint( $token->get_user_id() ) === $owner_id;
 	}
 
 	/**
@@ -5806,6 +5948,32 @@ class Chip_Woocommerce_Gateway extends WC_Payment_Gateway {
 			return;
 		}
 
+		// Same selection as auto_charge(): the card must come from this gateway
+		// and belong to the order's customer, and the check runs before
+		// create_payment() so a refused charge leaves no unused purchase.
+		$token       = null;
+		$other_owner = false;
+		foreach ( $tokens as $t ) {
+			if ( $t->get_gateway_id() !== $this->id ) {
+				continue;
+			}
+			if ( $this->token_belongs_to_customer( $t, $order->get_customer_id() ) ) {
+				$token = $t;
+				break;
+			}
+			$other_owner = true;
+		}
+
+		if ( ! $token || empty( $token->get_token() ) ) {
+			$order->update_status( 'failed' );
+			$order->add_order_note(
+				$other_owner
+					? __( 'Pre-order charge skipped: the saved card belongs to a different customer.', 'chip-for-woocommerce' )
+					: __( 'No card token matching this gateway is available to charge.', 'chip-for-woocommerce' )
+			);
+			return;
+		}
+
 		$callback_url = add_query_arg( array( 'id' => $order->get_id() ), WC()->api_request_url( $this->id ) );
 		if ( defined( 'CHIP_WOOCOMMERCE_OLD_URL_SCHEME' ) && CHIP_WOOCOMMERCE_OLD_URL_SCHEME ) {
 			$callback_url = home_url( '/?wc-api=' . get_class( $this ) . '&id=' . $order->get_id() );
@@ -5909,22 +6077,6 @@ class Chip_Woocommerce_Gateway extends WC_Payment_Gateway {
 			do_action( 'wc_' . $this->id . '_chip_purchase', $payment, $order->get_id() );
 		}
 		do_action( 'chip_' . $this->id . '_chip_purchase', $payment, $order->get_id() );
-
-		$token = new WC_Payment_Token_CC();
-		foreach ( $tokens as $key => $t ) {
-			if ( $t->get_gateway_id() === $this->id ) {
-				$token = $t;
-				break;
-			}
-		}
-
-		// Guard: fail fast with a clear note if no token matches this
-		// gateway, instead of charging with an empty token.
-		if ( empty( $token->get_token() ) ) {
-			$order->update_status( 'failed' );
-			$order->add_order_note( __( 'No card token matching this gateway is available to charge.', 'chip-for-woocommerce' ) );
-			return;
-		}
 
 		if ( ! $this->get_lock( $order->get_id() ) ) {
 			$order->update_status( 'failed' );
